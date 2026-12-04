@@ -8,6 +8,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from .batch_requisition import (
+    LineConfirmationConflictError,
+    LineNotFoundError,
+    OrderNotFoundError,
+)
 from .pipeline import ReagentSearchPipeline
 from .purity_alias_graph import AliasCycleError
 from .reagent_lexicon import StaleLexiconRevisionError
@@ -23,6 +28,10 @@ REGISTERED_ROUTES = (
     {"method": "GET", "path": "/api/v1/requisitions/journal", "summary": "List recent requisition audit records"},
     {"method": "GET", "path": "/api/v1/requisitions/journal/<id>", "summary": "Fetch specific audit record by journal_id"},
     {"method": "POST", "path": "/api/v1/requisitions/snapshot", "summary": "Export atomic JSON journal snapshot"},
+    {"method": "POST", "path": "/api/v1/requisitions/orders", "summary": "Create batch requisition order with hold adjudication"},
+    {"method": "GET", "path": "/api/v1/requisitions/orders/<id>", "summary": "Fetch requisition order with line states and adjudication basis"},
+    {"method": "POST", "path": "/api/v1/requisitions/orders/<id>/confirm", "summary": "Confirm one order line (optimistic concurrency)"},
+    {"method": "POST", "path": "/api/v1/requisitions/orders/<id>/withdraw", "summary": "Withdraw a line confirmation (tombstone)"},
 )
 
 
@@ -102,6 +111,16 @@ class ReagentRequestHandler(BaseHTTPRequestHandler):
             self._write_json(HTTPStatus.OK, record.to_dict())
             return
 
+        order_prefix = "/api/v1/requisitions/orders/"
+        if path.startswith(order_prefix):
+            order_id = path[len(order_prefix):]
+            order = self.server.pipeline.get_batch_order(order_id)
+            if order is None:
+                self._write_json(HTTPStatus.NOT_FOUND, {"error": "order_not_found", "order_id": order_id})
+                return
+            self._write_json(HTTPStatus.OK, order.to_dict())
+            return
+
         self._write_json(HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": path})
 
     def do_POST(self) -> None:
@@ -174,6 +193,45 @@ class ReagentRequestHandler(BaseHTTPRequestHandler):
                 self._write_json(HTTPStatus.OK, manifest.to_dict())
                 return
 
+            if path == "/api/v1/requisitions/orders":
+                items = body.get("lines", [])
+                if not isinstance(items, list) or not items:
+                    raise ValueError("'lines' must be a non-empty JSON array")
+                order = self.server.pipeline.create_batch_order(
+                    lines=items,
+                    applicant_id=str(body.get("applicant_id", "U-API")),
+                    applicant_role=str(body.get("applicant_role", "L2_LAB_STAFF")),
+                    safety_training_valid=bool(body.get("safety_training_valid", True)),
+                    top_k=body.get("top_k"),
+                    lexicon_version=body.get("lexicon_version"),
+                )
+                self._write_json(HTTPStatus.CREATED, order.to_dict())
+                return
+
+            order_prefix = "/api/v1/requisitions/orders/"
+            if path.startswith(order_prefix) and path.endswith("/confirm"):
+                order_id = path[len(order_prefix):-len("/confirm")]
+                outcome = self.server.pipeline.confirm_order_line(
+                    order_id=order_id,
+                    line_id=str(body["line_id"]),
+                    sku_code=str(body["sku_code"]),
+                    expected_revision=int(body["expected_revision"]),
+                    actor_id=str(body.get("actor_id", "U-API")),
+                )
+                self._write_json(HTTPStatus.OK, outcome.to_dict())
+                return
+
+            if path.startswith(order_prefix) and path.endswith("/withdraw"):
+                order_id = path[len(order_prefix):-len("/withdraw")]
+                outcome = self.server.pipeline.withdraw_order_line(
+                    order_id=order_id,
+                    line_id=str(body["line_id"]),
+                    expected_revision=int(body["expected_revision"]),
+                    actor_id=str(body.get("actor_id", "U-API")),
+                )
+                self._write_json(HTTPStatus.OK, outcome.to_dict())
+                return
+
             self._write_json(HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": path})
         except StaleLexiconRevisionError as exc:
             self._write_json(
@@ -193,6 +251,25 @@ class ReagentRequestHandler(BaseHTTPRequestHandler):
                     "cycle_path": list(exc.cycle_path),
                     "detail": str(exc),
                 },
+            )
+        except LineConfirmationConflictError as exc:
+            self._write_json(
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "line_transition_conflict",
+                    "line_id": exc.line_id,
+                    "expected_revision": exc.expected_revision,
+                    "actual_revision": exc.actual_revision,
+                    "actual_state": exc.actual_state,
+                    "reject_reason": exc.reject_reason,
+                    "event_id": exc.event_id,
+                    "detail": str(exc),
+                },
+            )
+        except (OrderNotFoundError, LineNotFoundError) as exc:
+            self._write_json(
+                HTTPStatus.NOT_FOUND,
+                {"error": "requisition_resource_not_found", "detail": str(exc)},
             )
         except (KeyError, ValueError, TypeError) as exc:
             self._write_json(HTTPStatus.BAD_REQUEST, {"error": "validation_error", "detail": str(exc)})

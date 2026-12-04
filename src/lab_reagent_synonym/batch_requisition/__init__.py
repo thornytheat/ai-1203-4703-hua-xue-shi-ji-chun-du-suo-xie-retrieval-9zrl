@@ -1,0 +1,45 @@
+"""Batch requisition order subsystem (M8): hold adjudication and line confirmations."""
+
+from .contracts import (
+    CONFIRMABLE_STATES,
+    LINE_STATES,
+    LINE_STATE_CONFIRMED,
+    LINE_STATE_DISPUTED,
+    LINE_STATE_HELD,
+    LINE_STATE_PENDING,
+    LINE_STATE_UNMATCHED,
+    LINE_STATE_WITHDRAWN,
+    WITHDRAWABLE_STATES,
+    HoldAdjudication,
+    LineConfirmationConflictError,
+    LineEventRecord,
+    LineNotFoundError,
+    LineResolution,
+    LineTransitionOutcome,
+    OrderLineView,
+    OrderNotFoundError,
+    RequisitionOrderView,
+)
+from .service import BatchRequisitionService
+
+__all__ = [
+    "BatchRequisitionService",
+    "CONFIRMABLE_STATES",
+    "HoldAdjudication",
+    "LINE_STATES",
+    "LINE_STATE_CONFIRMED",
+    "LINE_STATE_DISPUTED",
+    "LINE_STATE_HELD",
+    "LINE_STATE_PENDING",
+    "LINE_STATE_UNMATCHED",
+    "LINE_STATE_WITHDRAWN",
+    "LineConfirmationConflictError",
+    "LineEventRecord",
+    "LineNotFoundError",
+    "LineResolution",
+    "LineTransitionOutcome",
+    "OrderLineView",
+    "OrderNotFoundError",
+    "RequisitionOrderView",
+    "WITHDRAWABLE_STATES",
+]

@@ -152,12 +152,60 @@ class ReagentSQLiteStore:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS requisition_orders (
+                    order_id TEXT PRIMARY KEY,
+                    applicant_id TEXT NOT NULL,
+                    applicant_role TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    lexicon_version INTEGER NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    config_digest TEXT NOT NULL,
+                    adjudication_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS requisition_order_lines (
+                    order_id TEXT NOT NULL,
+                    line_id TEXT NOT NULL,
+                    line_no INTEGER NOT NULL,
+                    raw_query TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    resolved_sku TEXT NOT NULL,
+                    approximate INTEGER NOT NULL,
+                    confirmed_sku TEXT NOT NULL,
+                    confirmed_by TEXT NOT NULL,
+                    resolution_json TEXT NOT NULL,
+                    hold_basis_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (order_id, line_id),
+                    FOREIGN KEY (order_id) REFERENCES requisition_orders(order_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS requisition_line_events (
+                    event_id TEXT PRIMARY KEY,
+                    order_id TEXT NOT NULL,
+                    line_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    sku_code TEXT NOT NULL,
+                    actor_id TEXT NOT NULL,
+                    expected_revision INTEGER NOT NULL,
+                    applied INTEGER NOT NULL,
+                    reject_reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_lexicon_edges_ver
                     ON lexicon_edges(version);
                 CREATE INDEX IF NOT EXISTS idx_catalog_cas
                     ON reagent_catalog(cas_number);
                 CREATE INDEX IF NOT EXISTS idx_journal_created
                     ON requisition_journal(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_order_lines_order
+                    ON requisition_order_lines(order_id);
+                CREATE INDEX IF NOT EXISTS idx_line_events_order
+                    ON requisition_line_events(order_id, line_id);
                 """
                 )
             finally:
@@ -366,3 +414,199 @@ class ReagentSQLiteStore:
                 record["payload"] = json.loads(record.pop("payload_json"))
                 records.append(record)
             return records
+
+    # ------------------------------------------------------------------
+    # Batch requisition orders: line state machine with optimistic locking
+    # ------------------------------------------------------------------
+
+    def create_requisition_order(
+        self,
+        order_row: dict[str, Any],
+        line_rows: list[dict[str, Any]],
+    ) -> None:
+        """Persist a new requisition order with all of its resolved lines atomically."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO requisition_orders (
+                    order_id, applicant_id, applicant_role, status, lexicon_version,
+                    policy_hash, config_digest, adjudication_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    order_row["order_id"],
+                    order_row["applicant_id"],
+                    order_row["applicant_role"],
+                    order_row["status"],
+                    int(order_row["lexicon_version"]),
+                    order_row["policy_hash"],
+                    order_row["config_digest"],
+                    json.dumps(order_row["adjudications"], ensure_ascii=False),
+                    order_row["created_at"],
+                    order_row["updated_at"],
+                ),
+            )
+            conn.executemany(
+                """
+                INSERT INTO requisition_order_lines (
+                    order_id, line_id, line_no, raw_query, state, revision,
+                    resolved_sku, approximate, confirmed_sku, confirmed_by,
+                    resolution_json, hold_basis_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                [
+                    (
+                        order_row["order_id"],
+                        line["line_id"],
+                        int(line["line_no"]),
+                        line["raw_query"],
+                        line["state"],
+                        int(line["revision"]),
+                        line["resolved_sku"],
+                        1 if line["approximate"] else 0,
+                        line["confirmed_sku"],
+                        line["confirmed_by"],
+                        json.dumps(line["resolution"], ensure_ascii=False),
+                        json.dumps(line["hold_basis"], ensure_ascii=False),
+                        line["updated_at"],
+                    )
+                    for line in line_rows
+                ],
+            )
+
+    def fetch_requisition_order(self, order_id: str) -> dict[str, Any] | None:
+        """Load an order header plus all lines and events; None when missing."""
+        with self.readonly() as conn:
+            order_row = conn.execute(
+                "SELECT * FROM requisition_orders WHERE order_id = ?;",
+                (order_id,),
+            ).fetchone()
+            if order_row is None:
+                return None
+            order = dict(order_row)
+            order["adjudications"] = json.loads(order.pop("adjudication_json"))
+            line_rows = conn.execute(
+                """
+                SELECT * FROM requisition_order_lines
+                WHERE order_id = ? ORDER BY line_no ASC, line_id ASC;
+                """,
+                (order_id,),
+            ).fetchall()
+            order["lines"] = [self._decode_order_line(dict(row)) for row in line_rows]
+            event_rows = conn.execute(
+                """
+                SELECT * FROM requisition_line_events
+                WHERE order_id = ? ORDER BY created_at ASC, event_id ASC;
+                """,
+                (order_id,),
+            ).fetchall()
+            events: list[dict[str, Any]] = []
+            for row in event_rows:
+                event = dict(row)
+                event["applied"] = bool(event["applied"])
+                events.append(event)
+            order["events"] = events
+            return order
+
+    @staticmethod
+    def _decode_order_line(row: dict[str, Any]) -> dict[str, Any]:
+        row["approximate"] = bool(row["approximate"])
+        row["resolution"] = json.loads(row.pop("resolution_json"))
+        row["hold_basis"] = json.loads(row.pop("hold_basis_json"))
+        return row
+
+    def transition_order_line(
+        self,
+        order_id: str,
+        line_id: str,
+        *,
+        expected_revision: int,
+        allowed_states: tuple[str, ...],
+        new_state: str,
+        confirmed_sku: str,
+        confirmed_by: str,
+        event: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Compare-and-swap one order line inside BEGIN IMMEDIATE and log the event.
+
+        Exactly one concurrent transition wins: the loser's expected_revision no
+        longer matches and its event is persisted with applied=0 so late-arriving
+        confirmations stay visible in the audit log without resurrecting the line.
+        """
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM requisition_order_lines
+                WHERE order_id = ? AND line_id = ?;
+                """,
+                (order_id, line_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"line_not_found:{order_id}/{line_id}")
+            line = dict(row)
+            actual_revision = int(line["revision"])
+            actual_state = str(line["state"])
+
+            reject_reason = ""
+            if actual_revision != int(expected_revision):
+                reject_reason = "STALE_REVISION"
+            elif actual_state not in allowed_states:
+                reject_reason = "STATE_NOT_ALLOWED"
+            applied = not reject_reason
+
+            now = utc_now_iso()
+            if applied:
+                conn.execute(
+                    """
+                    UPDATE requisition_order_lines
+                    SET state = ?, revision = revision + 1, confirmed_sku = ?,
+                        confirmed_by = ?, updated_at = ?
+                    WHERE order_id = ? AND line_id = ? AND revision = ?;
+                    """,
+                    (
+                        new_state,
+                        confirmed_sku,
+                        confirmed_by,
+                        now,
+                        order_id,
+                        line_id,
+                        actual_revision,
+                    ),
+                )
+                line["state"] = new_state
+                line["revision"] = actual_revision + 1
+                line["confirmed_sku"] = confirmed_sku
+                line["confirmed_by"] = confirmed_by
+                line["updated_at"] = now
+            conn.execute(
+                """
+                INSERT INTO requisition_line_events (
+                    event_id, order_id, line_id, event_type, sku_code, actor_id,
+                    expected_revision, applied, reject_reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    event["event_id"],
+                    order_id,
+                    line_id,
+                    event["event_type"],
+                    event["sku_code"],
+                    event["actor_id"],
+                    int(expected_revision),
+                    1 if applied else 0,
+                    reject_reason,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE requisition_orders SET updated_at = ? WHERE order_id = ?;",
+                (now, order_id),
+            )
+            return {
+                "applied": applied,
+                "reject_reason": reject_reason,
+                "actual_revision": actual_revision,
+                "actual_state": actual_state,
+                "line": self._decode_order_line(line),
+                "event_created_at": now,
+            }

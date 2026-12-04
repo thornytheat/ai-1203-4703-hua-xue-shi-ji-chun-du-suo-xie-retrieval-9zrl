@@ -16,6 +16,7 @@
 | M5 危化管制策略过滤 | 按易制毒/易制爆/剧毒等级、角色资质与申领量上限执行准入拦截 | `POST /api/v1/requisitions/search` | `src/lab_reagent_synonym/hazmat_policy_filter/contracts.py` `src/lab_reagent_synonym/hazmat_policy_filter/service.py` | `tests/test_hazmat_policy_filter.py` |
 | M6 纯度融合与置信度校准 | 执行 RRF/分位数融合、IPS 位置纠偏、温度缩放降低 ECE 与 OOD 拒识 | `POST /api/v1/requisitions/search` | `src/lab_reagent_synonym/grade_calibrator/contracts.py` `src/lab_reagent_synonym/grade_calibrator/service.py` | `tests/test_grade_calibrator.py` |
 | M7 申领追溯账本与快照 | 绑定生效词典版本与策略哈希持久化申领记录并原子导出 JSON 快照 | `POST /api/v1/requisitions/snapshot` | `src/lab_reagent_synonym/requisition_journal/contracts.py` `src/lab_reagent_synonym/requisition_journal/service.py` | `tests/test_requisition_journal.py` |
+| M8 批量申领单与暂扣裁定 | 在原申领单上标注逐行可领结果,以乐观锁裁决并发确认、撤回墓碑与争议行连带暂扣范围 | `POST /api/v1/requisitions/orders` `POST /api/v1/requisitions/orders/<id>/confirm` `POST /api/v1/requisitions/orders/<id>/withdraw` | `src/lab_reagent_synonym/batch_requisition/contracts.py` `src/lab_reagent_synonym/batch_requisition/service.py` | `tests/test_batch_requisition.py` |
 
 ## 陷阱登记
 
@@ -29,6 +30,9 @@
 | TRAP-53 | 短查询与长噪声查询拼批执行后得分发生漂移 | 批内共享统计量或跨样本归一导致单条与拼批排序不一致 | 语料统计量初始化冻结，批量匹配逐条隔离计算零跨样本泄漏 | `src/lab_reagent_synonym/catalog_matcher/service.py:202` | `tests/test_catalog_matcher.py::TestCatalogMatcher::test_trap53_batch1_equals_mixed_length_batch8_invariance` |
 | TRAP-50 | 无界 BM25 与 `[0, 1]` 纯度/CAS 分直接相加且忽视历史曝光偏置 | 量纲大的一路垄断排序，低曝光高质试剂长期沉底 | RRF 秩融合结合分位数归一保证常数缩放不变，并叠加 IPS 位置纠偏 | `src/lab_reagent_synonym/grade_calibrator/service.py:120` | `tests/test_grade_calibrator.py::TestGradeCalibrator::test_trap50_channel_constant_scaling_invariance` |
 | TRAP-44 | 未校准 Logits 直接当概率放行且对非试剂 OOD 查询给出高置信 | 置信度虚高（高 ECE），食堂/办公等无关查询被错误放行 | 验证集温度缩放优化降低 ECE，并按覆盖度与域内能量门限执行 OOD 拒识 | `src/lab_reagent_synonym/grade_calibrator/service.py:77` | `tests/test_grade_calibrator.py::TestGradeCalibrator::test_trap44_temperature_scaling_reduces_ece_on_overconfident_logits` |
+| TRAP-61 | 同一申领行被两个终端并发确认不同货号 | 后写覆盖先写，单上出现两个"已确认"货号，发货凭据不一致 | 行级 `revision` 乐观锁在 `BEGIN IMMEDIATE` 内比较并交换，仅一个确认生效，败者落 `STALE_REVISION` 事件 | `src/lab_reagent_synonym/reagent_store.py` `transition_order_line` | `tests/test_batch_requisition.py::TestBatchRequisitionOrder::test_concurrent_confirm_different_skus_exactly_one_wins` |
+| TRAP-62 | 撤回确认后，网络重试/迟到确认记录再次到达 | 迟到写把已撤回的行复活成可领，账实不符 | 撤回使 `revision` 单调递增形成墓碑，迟到确认携带旧 `revision` 必然被拒并以 `applied=0` 留痕 | `src/lab_reagent_synonym/batch_requisition/service.py` `confirm_line` | `tests/test_batch_requisition.py::TestBatchRequisitionOrder::test_withdraw_then_late_confirm_cannot_resurrect_line` |
+| TRAP-63 | 货号与别名指向不同试剂；逐行放行让出错别名继续坑其他行，整批暂停又拖住有独立凭据的货 | 二选一：要么放任错误别名扩散，要么误伤正常行 | 争议行留待核对；系统按本批检索依据（共享 `tainted_terms` 且无显式 CAS/货号凭据）裁定连带暂扣范围，独立凭据行记入 `spared_lines` 放行，依据写回申领单 | `src/lab_reagent_synonym/batch_requisition/service.py` `_adjudicate_holds` | `tests/test_batch_requisition.py::TestBatchRequisitionOrder::test_hold_adjudication_holds_alias_dependent_lines_and_spares_independent` |
 
 ## 对账与不变量规则
 

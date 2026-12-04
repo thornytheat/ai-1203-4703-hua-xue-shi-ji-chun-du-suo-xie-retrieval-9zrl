@@ -38,3 +38,19 @@
 - SQLite 启用 `PRAGMA journal_mode=WAL` 与外键约束；
 - 申领账本记录绑定 `lexicon_version`、`policy_hash`、`config_digest` 与 `cache_key`；
 - JSON 快照通过同目录临时文件 `flush + fsync + os.replace` 原子替换，并附带 `checksum_sha256`。
+
+## 5. 批量申领单、行确认状态机与暂扣裁定
+
+1. **单上行状态机**：每行维护 `state × revision`，生命周期为
+   `PENDING -> CONFIRMED -> WITHDRAWN (-> CONFIRMED ...)`，另有 `DISPUTED`（货号与别名指向不同 CAS，留待核对）、
+   `HELD`（连带暂扣）、`UNMATCHED`（OOD 或未命中）。仅 `PENDING`/`WITHDRAWN` 可确认，仅 `CONFIRMED` 可撤回。
+2. **乐观锁确认**：确认/撤回必须携带 `expected_revision`，`BEGIN IMMEDIATE` 事务内比对当前 `revision` 与状态，
+   不一致则以 `STALE_REVISION` / `STATE_NOT_ALLOWED` 拒绝（HTTP `409`）；同一行并发确认不同货号时仅一个生效。
+   撤回使 `revision` 单调递增形成墓碑，迟到的确认记录携带旧 `revision` 必然失败，不能把该行恢复成可领；
+   所有尝试（含被拒绝的迟到记录）均落 `requisition_line_events` 留痕。
+3. **争议判定**：行内显式货号指向的目录试剂（`sku_pointed`）与别名证据最优候选（`alias_pointed`）CAS 不一致时，
+   该行置 `DISPUTED` 并记录双侧凭据与 `tainted_terms`（剔除 CAS/货号字面值后的别名证据项）。
+4. **暂扣裁定**：对每条争议行，系统在本批检索依据内裁定连带范围——其余行的命中项与 `tainted_terms` 有交集且
+   无单内显式 CAS/货号凭据（`exact_identifier_hit = False`）者一并暂扣（`HELD`）；
+   共享别名但有显式标识符独立命中者记入 `spared_lines` 放行。裁定书（争议行、污染证据、暂扣行、放行行与中文依据）
+   写入申领单 `adjudications`，被暂扣行回写 `hold_basis`。

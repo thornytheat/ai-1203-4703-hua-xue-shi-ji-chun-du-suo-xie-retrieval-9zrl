@@ -12,6 +12,7 @@
 - **批不变多路匹配与危化管制门禁**：基于冻结语料统计量独立计算单条查询得分，确保 `batch=1` 与混长短拼批输出一致；按易制毒、易制爆、剧毒与申领人资质等级及申领量上限执行准入过滤。
 - **异构融合、温度校准与 OOD 拒识**：采用 RRF 与秩分位数融合消除通道量纲失衡，叠加位置逆倾向纠偏（IPS）、温度缩放置信度校准（降低 ECE）以及低能量域外查询拒识。
 - **申领追溯账本与原子快照**：每次查询落盘词典版本、管制策略哈希、展开路径与拦截明细，支持临时文件 `os.replace` 原子导出 JSON 快照。
+- **批量申领单与暂扣裁定**：批量检索命中近似货号后在原申领单逐行标注可领结果；行级乐观锁保证同一行并发确认不同货号仅一个生效，撤回形成墓碑使迟到确认无法复活该行；货号与别名指向不同试剂时争议行留待核对，系统按本批检索依据裁定共享出错别名且无独立 CAS/货号凭据的行一并暂扣，并将裁定依据写回申领单。
 
 ## 快速启动
 
@@ -36,6 +37,12 @@ PYTHONPATH=src python3 -m lab_reagent_synonym.cli demo-dirty
 # 回读持久化申领账本并导出原子 JSON 快照
 PYTHONPATH=src python3 -m lab_reagent_synonym.cli inspect-journal --limit 10 --export-snapshot
 
+# 批量申领单:建单(含暂扣裁定)、确认、撤回、查单
+PYTHONPATH=src python3 -m lab_reagent_synonym.cli create-order --input-file sample_data/normal_requisition_queries.json
+PYTHONPATH=src python3 -m lab_reagent_synonym.cli confirm-line --order-id ORD-XXX --line-id L1 --sku 000108 --expected-revision 1
+PYTHONPATH=src python3 -m lab_reagent_synonym.cli withdraw-line --order-id ORD-XXX --line-id L1 --expected-revision 2
+PYTHONPATH=src python3 -m lab_reagent_synonym.cli inspect-order --order-id ORD-XXX
+
 # 启动 HTTP API 服务（默认端口 18322）
 PYTHONPATH=src python3 -m lab_reagent_synonym.cli serve --host 0.0.0.0 --port 18322
 ```
@@ -53,5 +60,5 @@ curl -s http://127.0.0.1:18322/routes
 - `configs/`：`lexicon_policy.json`（纯度层级与危化管控规则）、`calibration_rules.json`（融合与温度校准参数）
 - `docs/`：`SPEC.md`（数据契约与公式规格）、`DEPTH.md`（模块与陷阱登记）
 - `sample_data/`：试剂目录种子、v1 词典基线、正常申领样例与脏边界样例
-- `src/lab_reagent_synonym/`：7 个物理隔离业务子包与顶层 SQLite WAL 存储/编排/API/CLI
-- `tests/`：7 个模块独立单测文件与 1 个端到端工作流测试文件
+- `src/lab_reagent_synonym/`：8 个物理隔离业务子包与顶层 SQLite WAL 存储/编排/API/CLI
+- `tests/`：8 个模块独立单测文件与 1 个端到端工作流测试文件

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from .batch_requisition import LineConfirmationConflictError
 from .http_api import serve_forever
 from .pipeline import ReagentSearchPipeline
 from .purity_alias_graph import AliasCycleError
@@ -57,6 +58,27 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_cmd.add_argument("--journal-id", default=None)
     inspect_cmd.add_argument("--limit", type=int, default=10)
     inspect_cmd.add_argument("--export-snapshot", action="store_true")
+
+    order_cmd = sub.add_parser("create-order", help="Create batch requisition order from a JSON lines file")
+    order_cmd.add_argument("--input-file", required=True, help="JSON file with a 'lines' array or bare line list")
+    order_cmd.add_argument("--applicant-id", default="U-ADMIN-001")
+    order_cmd.add_argument("--role", default="L2_LAB_STAFF")
+
+    confirm_cmd = sub.add_parser("confirm-line", help="Confirm one order line as issuable")
+    confirm_cmd.add_argument("--order-id", required=True)
+    confirm_cmd.add_argument("--line-id", required=True)
+    confirm_cmd.add_argument("--sku", required=True, help="SKU code being confirmed")
+    confirm_cmd.add_argument("--expected-revision", type=int, required=True)
+    confirm_cmd.add_argument("--actor-id", default="U-ADMIN-001")
+
+    withdraw_cmd = sub.add_parser("withdraw-line", help="Withdraw a previously applied line confirmation")
+    withdraw_cmd.add_argument("--order-id", required=True)
+    withdraw_cmd.add_argument("--line-id", required=True)
+    withdraw_cmd.add_argument("--expected-revision", type=int, required=True)
+    withdraw_cmd.add_argument("--actor-id", default="U-ADMIN-001")
+
+    inspect_order_cmd = sub.add_parser("inspect-order", help="Show a requisition order with line states and adjudication basis")
+    inspect_order_cmd.add_argument("--order-id", required=True)
 
     return parser
 
@@ -185,6 +207,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.export_snapshot:
             result["snapshot"] = pipeline.journal.export_atomic_snapshot().to_dict()
         _print_json(result)
+        return 0
+
+    if args.command == "create-order":
+        raw_payload = json.loads(Path(args.input_file).read_text(encoding="utf-8"))
+        lines = raw_payload["lines"] if isinstance(raw_payload, dict) else raw_payload
+        order = pipeline.create_batch_order(
+            lines=lines,
+            applicant_id=args.applicant_id,
+            applicant_role=args.role,
+        )
+        _print_json(order.to_dict())
+        return 0
+
+    if args.command == "confirm-line":
+        try:
+            outcome = pipeline.confirm_order_line(
+                order_id=args.order_id,
+                line_id=args.line_id,
+                sku_code=args.sku,
+                expected_revision=args.expected_revision,
+                actor_id=args.actor_id,
+            )
+        except LineConfirmationConflictError as exc:
+            _print_json({"error": "line_transition_conflict", "reject_reason": exc.reject_reason,
+                         "actual_revision": exc.actual_revision, "actual_state": exc.actual_state})
+            return 1
+        _print_json(outcome.to_dict())
+        return 0
+
+    if args.command == "withdraw-line":
+        try:
+            outcome = pipeline.withdraw_order_line(
+                order_id=args.order_id,
+                line_id=args.line_id,
+                expected_revision=args.expected_revision,
+                actor_id=args.actor_id,
+            )
+        except LineConfirmationConflictError as exc:
+            _print_json({"error": "line_transition_conflict", "reject_reason": exc.reject_reason,
+                         "actual_revision": exc.actual_revision, "actual_state": exc.actual_state})
+            return 1
+        _print_json(outcome.to_dict())
+        return 0
+
+    if args.command == "inspect-order":
+        order = pipeline.get_batch_order(args.order_id)
+        if order is None:
+            _print_json({"error": "order_not_found", "order_id": args.order_id})
+            return 1
+        _print_json(order.to_dict())
         return 0
 
     return 1

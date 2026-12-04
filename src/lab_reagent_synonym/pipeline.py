@@ -5,15 +5,26 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable
 
+from .batch_requisition import (
+    BatchRequisitionService,
+    LineResolution,
+    LineTransitionOutcome,
+    RequisitionOrderView,
+)
 from .cas_token_normalizer import CasTokenNormalizerService
+from .cas_token_normalizer.contracts import QueryNormalizationResult
 from .catalog_matcher import (
     CatalogMatcherService,
     CatalogReagentItem,
     SingleQueryMatchInput,
 )
+from .catalog_matcher.contracts import MatchCandidate
 from .grade_calibrator import CalibrationConfig, GradeCalibratorService
+from .grade_calibrator.contracts import CalibrationOutcome
 from .hazmat_policy_filter import ApplicantContext, HazmatPolicyFilterService
+from .hazmat_policy_filter.contracts import HazmatFilterSummary
 from .purity_alias_graph import PurityAliasGraphService
+from .purity_alias_graph.contracts import PurityAliasExpansionResult
 from .reagent_lexicon import (
     LexiconEdgeRecord,
     LexiconPublishRequest,
@@ -48,6 +59,7 @@ class ReagentSearchPipeline:
             store=self.store,
             snapshot_dir=self.settings.data_dir / "snapshots",
         )
+        self.batch_orders = BatchRequisitionService(store=self.store)
         self._bootstrap_seed_data()
         self.matcher = self._build_matcher()
 
@@ -114,19 +126,26 @@ class ReagentSearchPipeline:
         )
         return published
 
-    def search_requisition(
+    def _run_search_core(
         self,
         query_text: str,
-        applicant_id: str = "U-ADMIN-001",
-        applicant_role: str = "L2_LAB_STAFF",
-        requested_volume_ml: int | None = None,
-        required_grade: str = "",
-        request_id: str = "",
-        safety_training_valid: bool = True,
-        top_k: int | None = None,
-        lexicon_version: int | None = None,
-    ) -> RequisitionAuditRecord:
-        """Execute single reagent search end-to-end and persist full audit lineage."""
+        applicant_id: str,
+        applicant_role: str,
+        requested_volume_ml: int | None,
+        required_grade: str,
+        safety_training_valid: bool,
+        top_k: int | None,
+        lexicon_version: int | None,
+        request_id: str,
+    ) -> tuple[
+        QueryNormalizationResult,
+        PurityAliasExpansionResult,
+        ApplicantContext,
+        tuple[MatchCandidate, ...],
+        HazmatFilterSummary,
+        CalibrationOutcome,
+    ]:
+        """Shared normalize -> expand -> match -> hazmat -> calibrate search core."""
         snapshot = self.lexicon.get_revision(version=lexicon_version)
         if snapshot is None:
             raise RuntimeError("Active reagent lexicon is empty; publish or seed a revision first")
@@ -184,6 +203,32 @@ class ReagentSearchPipeline:
             allowed_candidates,
             hazmat_summary=hazmat_summary,
         )
+        return norm, expansion, applicant, raw_candidates, hazmat_summary, calibration
+
+    def search_requisition(
+        self,
+        query_text: str,
+        applicant_id: str = "U-ADMIN-001",
+        applicant_role: str = "L2_LAB_STAFF",
+        requested_volume_ml: int | None = None,
+        required_grade: str = "",
+        request_id: str = "",
+        safety_training_valid: bool = True,
+        top_k: int | None = None,
+        lexicon_version: int | None = None,
+    ) -> RequisitionAuditRecord:
+        """Execute single reagent search end-to-end and persist full audit lineage."""
+        norm, expansion, applicant, _raw, hazmat_summary, calibration = self._run_search_core(
+            query_text=query_text,
+            applicant_id=applicant_id,
+            applicant_role=applicant_role,
+            requested_volume_ml=requested_volume_ml,
+            required_grade=required_grade,
+            safety_training_valid=safety_training_valid,
+            top_k=top_k,
+            lexicon_version=lexicon_version,
+            request_id=request_id,
+        )
         return self.journal.record_requisition(
             request_id=request_id,
             applicant=applicant,
@@ -193,6 +238,177 @@ class ReagentSearchPipeline:
             calibration=calibration,
             config_digest=self.settings.combined_config_digest(),
         )
+
+    # ------------------------------------------------------------------
+    # M8: batch requisition orders with line confirmation state machine
+    # ------------------------------------------------------------------
+
+    def create_batch_order(
+        self,
+        lines: Iterable[dict[str, Any]],
+        applicant_id: str = "U-ADMIN-001",
+        applicant_role: str = "L2_LAB_STAFF",
+        safety_training_valid: bool = True,
+        top_k: int | None = None,
+        lexicon_version: int | None = None,
+    ) -> RequisitionOrderView:
+        """Resolve each requisition line, adjudicate batch holds, and persist the order."""
+        resolutions: list[LineResolution] = []
+        used_lexicon_version = self.lexicon.current_version
+        for idx, item in enumerate(lines, start=1):
+            query_text = str(item.get("query_text", ""))
+            line_id = str(item.get("line_id") or f"L{idx}")
+            norm, expansion, _applicant, raw_candidates, _hazmat, calibration = (
+                self._run_search_core(
+                    query_text=query_text,
+                    applicant_id=applicant_id,
+                    applicant_role=applicant_role,
+                    requested_volume_ml=item.get("requested_volume_ml"),
+                    required_grade=str(item.get("required_grade", "")),
+                    safety_training_valid=safety_training_valid,
+                    top_k=top_k,
+                    lexicon_version=lexicon_version,
+                    request_id=line_id,
+                )
+            )
+            used_lexicon_version = expansion.lexicon_version
+            resolutions.append(
+                self._build_line_resolution(
+                    line_id=line_id,
+                    line_no=idx,
+                    query_text=query_text,
+                    norm=norm,
+                    expansion=expansion,
+                    raw_candidates=raw_candidates,
+                    calibration=calibration,
+                )
+            )
+        return self.batch_orders.create_order(
+            applicant_id=applicant_id,
+            applicant_role=applicant_role,
+            resolutions=resolutions,
+            lexicon_version=used_lexicon_version,
+            policy_hash=self.hazmat_filter.policy_hash,
+            config_digest=self.settings.combined_config_digest(),
+        )
+
+    @staticmethod
+    def _build_line_resolution(
+        line_id: str,
+        line_no: int,
+        query_text: str,
+        norm: QueryNormalizationResult,
+        expansion: PurityAliasExpansionResult,
+        raw_candidates: tuple[MatchCandidate, ...],
+        calibration: CalibrationOutcome,
+    ) -> LineResolution:
+        """Annotate one order line with its issuable result and dispute evidence."""
+        raw_by_sku = {cand.item.sku_code: cand for cand in raw_candidates}
+        ranked = calibration.ranked_items
+        top = ranked[0] if ranked else None
+
+        explicit_skus = [match.sku_code for match in norm.sku_matches]
+        explicit_cas = [match.cas_string for match in norm.cas_matches]
+
+        # 货号字面值指向的试剂(目录事实,不经过融合排序)。
+        sku_pointed = next(
+            (raw_by_sku[sku] for sku in explicit_skus if sku in raw_by_sku),
+            None,
+        )
+        # 别名证据指向的最优候选(排除货号字面值直接命中的 SKU)。
+        alias_pointed = next(
+            (
+                cand
+                for cand in raw_candidates
+                if cand.item.sku_code not in set(explicit_skus)
+                and cand.scores.matched_terms
+            ),
+            None,
+        )
+        disputed = bool(
+            sku_pointed is not None
+            and alias_pointed is not None
+            and alias_pointed.item.cas_number != sku_pointed.item.cas_number
+        )
+
+        resolved_sku = top.sku_code if top else ""
+        resolved_cas = top.cas_number if top else ""
+        resolved_name = top.canonical_name if top else ""
+        resolved_raw = raw_by_sku.get(resolved_sku)
+        matched_terms = tuple(resolved_raw.scores.matched_terms) if resolved_raw else ()
+        exact_identifier_hit = bool(
+            resolved_sku
+            and (resolved_sku in explicit_skus or resolved_cas in explicit_cas)
+        )
+
+        dispute_detail: dict[str, Any] = {}
+        if disputed:
+            assert sku_pointed is not None and alias_pointed is not None
+            dispute_detail = {
+                "sku_pointed": {
+                    "sku_code": sku_pointed.item.sku_code,
+                    "cas_number": sku_pointed.item.cas_number,
+                    "canonical_name": sku_pointed.item.canonical_name,
+                },
+                "alias_pointed": {
+                    "sku_code": alias_pointed.item.sku_code,
+                    "cas_number": alias_pointed.item.cas_number,
+                    "canonical_name": alias_pointed.item.canonical_name,
+                },
+                "tainted_terms": list(alias_pointed.scores.matched_terms),
+            }
+
+        return LineResolution(
+            line_id=line_id,
+            line_no=line_no,
+            raw_query=query_text,
+            resolved_sku=resolved_sku,
+            resolved_cas=resolved_cas,
+            resolved_name=resolved_name,
+            approximate=bool(resolved_sku) and not exact_identifier_hit,
+            exact_identifier_hit=exact_identifier_hit,
+            matched_terms=matched_terms,
+            disputed=disputed,
+            dispute_detail=dispute_detail,
+            ood_rejected=calibration.ood_rejected,
+            ood_reason=calibration.ood_reason,
+            candidates=tuple(item.to_dict() for item in ranked),
+            cache_key=expansion.cache_key,
+            lexicon_version=expansion.lexicon_version,
+        )
+
+    def confirm_order_line(
+        self,
+        order_id: str,
+        line_id: str,
+        sku_code: str,
+        expected_revision: int,
+        actor_id: str = "U-ADMIN-001",
+    ) -> LineTransitionOutcome:
+        return self.batch_orders.confirm_line(
+            order_id=order_id,
+            line_id=line_id,
+            sku_code=sku_code,
+            expected_revision=expected_revision,
+            actor_id=actor_id,
+        )
+
+    def withdraw_order_line(
+        self,
+        order_id: str,
+        line_id: str,
+        expected_revision: int,
+        actor_id: str = "U-ADMIN-001",
+    ) -> LineTransitionOutcome:
+        return self.batch_orders.withdraw_confirmation(
+            order_id=order_id,
+            line_id=line_id,
+            expected_revision=expected_revision,
+            actor_id=actor_id,
+        )
+
+    def get_batch_order(self, order_id: str) -> RequisitionOrderView | None:
+        return self.batch_orders.get_order(order_id)
 
     def search_batch(self, requests: Iterable[dict[str, Any]]) -> list[RequisitionAuditRecord]:
         """Run batch requisition search with guaranteed per-query batch invariance."""
